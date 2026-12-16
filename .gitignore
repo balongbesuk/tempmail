@@ -1,0 +1,6 @@
+.webhook-secret
+ecosystem.config.cjs
+data/
+*.log
+.env
+.env.*
