@@ -34,7 +34,8 @@ Pengirim → Cloudflare Email Routing catch-all @contoh.com
 ```
 
 Hanya alamat yang terdaftar (dibuat di UI, umur <24 jam) yang disimpan;
-email ke alamat lain dibuang diam-diam.
+email ke alamat lain ditolak. Email terlalu besar / inbox penuh ditandai
+placeholder di inbox, tidak hilang diam-diam.
 
 ## Syarat
 
@@ -64,9 +65,11 @@ Edit `ecosystem.config.cjs` dengan nilai milikmu sendiri:
 
 - `DOMAIN` — domain alamat temp mail, mis. `contoh.com` (apex, bukan
   subdomain; catch-all Email Routing hanya bekerja di apex).
-- `ACCESS_PASSWORD` — password login inbox, buat yang kuat.
-- `SESSION_SECRET` dan `WEBHOOK_SECRET` — string acak panjang, mis. hasil
-  `openssl rand -hex 32`. `WEBHOOK_SECRET` yang sama nanti dipasang di Worker.
+- `ACCESS_PASSWORD` — password login inbox, minimal 12 karakter.
+- `SESSION_SECRET` dan `WEBHOOK_SECRET` — string acak minimal 32 karakter,
+  mis. hasil `openssl rand -hex 32`. Server **menolak jalan** bila masih
+  placeholder contoh atau terlalu pendek. `WEBHOOK_SECRET` yang sama nanti
+  dipasang di Worker.
 - `DATA_DIR` — folder data, mis. `./data` atau path absolut di servermu.
 
 Semua secret hanya dari environment — jangan commit nilai aslinya
@@ -78,6 +81,7 @@ Amankan file konfigurasi: `chmod 600 ecosystem.config.cjs`.
 ```bash
 pm2 start ecosystem.config.cjs
 pm2 save
+pm2 startup   # jalankan perintah yang ditampilkan, agar hidup lagi sesudah reboot
 curl http://127.0.0.1:8790/health   # harus menjawab: ok
 ```
 
@@ -89,11 +93,10 @@ Lalu arahkan HTTPS-mu (Cloudflare Tunnel / reverse proxy) dari
 
 1. Cloudflare Dashboard → **Workers & Pages → Create → Worker**, beri nama
    mis. `tempmail-relay`.
-2. Ganti isi script-nya dengan isi `email-worker.js`, lalu **ubah URL webhook**
-   di dalamnya menjadi `https://tempmail.contoh.com/webhook/email`
-   (domainmu sendiri).
-3. Di **Settings → Variables and Secrets**, tambah secret
-   `WEBHOOK_SECRET` dengan nilai yang **sama persis** seperti di
+2. Ganti isi script-nya dengan isi `email-worker.js` apa adanya.
+3. Di **Settings → Variables and Secrets**, tambah variabel `WEBHOOK_URL`
+   = `https://tempmail.contoh.com/webhook/email` (domainmu sendiri) dan
+   secret `WEBHOOK_SECRET` dengan nilai yang **sama persis** seperti di
    `ecosystem.config.cjs`.
 4. Deploy Worker-nya.
 
@@ -137,6 +140,23 @@ Kamu menjalankan TempMail ini di server dan domainmu sendiri, jadi
 penyalahgunaan (mis. pendaftaran akun palsu/massal) adalah tanggung jawabmu
 dan bisa berakibat domainmu diblokir penyedia lain atau Cloudflare. Pakai
 sewajarnya untuk kebutuhan pribadi.
+
+## Troubleshooting
+
+- Server langsung berhenti: baca log `pm2 logs tempmail` — konfigurasi
+  placeholder/secret pendek ditolak dengan pesan jelas.
+- Email tidak masuk: cek catch-all Email Routing menunjuk Worker, variabel
+  `WEBHOOK_URL` benar, dan `WEBHOOK_SECRET` Worker = server.
+- Sesudah update, sesi login lama tidak berlaku; login ulang.
+
+## Uninstall
+
+1. **Matikan catch-all Email Routing dulu** (Email → Email Routing →
+   Routing rules → Catch-all → nonaktifkan). Langkah ini wajib: catch-all
+   yang tertinggal menelan semua email domainmu.
+2. Hapus Worker relay dan aturan Email Routing bila tidak dipakai lagi.
+3. `pm2 delete tempmail && pm2 save`, hapus folder aplikasi + `data/`.
+4. Hapus subdomain/tunnel `tempmail.contoh.com`.
 
 ## Update
 

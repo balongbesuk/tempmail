@@ -1,10 +1,18 @@
 // TempMail pribadi — terima email saja, inbox web berpassword, auto-hapus 24 jam.
 // Zero-dependency Node.js. Env: DOMAIN, WEB_PORT, ACCESS_PASSWORD, SESSION_SECRET, DATA_DIR, WEBHOOK_SECRET
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
-const DOMAIN = (process.env.DOMAIN || 'galaxynet.my.id').toLowerCase();
+const DOMAIN = (process.env.DOMAIN || '').toLowerCase();
 const WEB_PORT = +(process.env.WEB_PORT || 8790);
-const PASSWORD = process.env.ACCESS_PASSWORD || '', SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const PASSWORD = process.env.ACCESS_PASSWORD || '', SECRET = process.env.SESSION_SECRET || '';
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || '';
+// Fail-closed: placeholder contoh / secret pendek tidak boleh jalan apa adanya.
+const PLACEHOLDER = /^(GANTI|contoh|example|changeme|password|secret)/i;
+const configErrors = [];
+if (!DOMAIN || DOMAIN === 'contoh.com' || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(DOMAIN)) configErrors.push('DOMAIN wajib diisi domain aslimu');
+if (PASSWORD.length < 12 || PLACEHOLDER.test(PASSWORD)) configErrors.push('ACCESS_PASSWORD wajib >=12 karakter dan bukan placeholder');
+if (SECRET.length < 32 || PLACEHOLDER.test(SECRET)) configErrors.push('SESSION_SECRET wajib >=32 karakter acak');
+if (WEBHOOK_SECRET.length < 32 || PLACEHOLDER.test(WEBHOOK_SECRET)) configErrors.push('WEBHOOK_SECRET wajib >=32 karakter acak');
+if (configErrors.length) { console.error('Konfigurasi TempMail belum aman:\n- ' + configErrors.join('\n- ')); process.exit(1); }
 const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 const TTL = 24 * 3600 * 1000, MAX_SIZE = 1024 * 1024, MAX_PER_ADDR = 100;
 fs.mkdirSync(DATA, { recursive: true });
@@ -208,7 +216,7 @@ function extractParts(headers, body, state, depth) {
         const disp = ph['content-disposition'] || '';
         const isText = /text\/(plain|html)/i.test(pct) && !/attachment/i.test(disp);
         if (!isText) {
-          if (state.attachments.length < MAX_ATTACH_COUNT) state.attachments.push(makeAttachment(ph, pb, state));
+          if (state.attachments.length < MAX_ATTACH_COUNT) state.attachments.push(makeAttachment(ph, pb, state)); else if (!state.overflow) { state.overflow = true; state.attachments.push({ name: 'lampiran tambahan (melebihi 10, dibuang)', type: '-', size: 0, dangerous: false, tooLarge: true, dataB64: '' }); }
           continue;
         }
         const decoded = decodeBody(pb, ph['content-transfer-encoding'], (pct.match(/charset="?([^";\s]+)"?/i) || [])[1]);
@@ -239,26 +247,55 @@ function parseRaw(raw) {
   const parts = extractParts(h, body);
   const text = parts.text;
   const codeMatch = text.match(/(?:kode|code|otp|verifikasi|verification|pin)[^\d]{0,40}(\d{4,8})\b/i) || subject.match(/\b(\d{6})\b/);
-  return { from, subject, text, code: codeMatch ? codeMatch[1] : '', attachments: parts.attachments };
+  const auth = String(h['authentication-results'] || '');
+  const verified = /(?:dmarc|spf|dkim)=pass/i.test(auth);
+  return { from, subject, text, code: codeMatch ? codeMatch[1] : '', attachments: parts.attachments, verified };
 }
 function store(from, rcpts, raw) {
   const parsed = parseRaw(raw);
+  let stored = 0;
   for (const to of rcpts) {
-    if (db.messages.filter(m => m.to === to).length >= MAX_PER_ADDR) continue;
+    if (db.messages.filter(m => m.to === to).length >= MAX_PER_ADDR) {
+      // Jangan hilang diam-diam: placeholder sekali per jam, ganti pesan terlama.
+      const recent = db.messages.some(m => m.to === to && m.system && Date.now() - m.at < 3600000);
+      if (!recent) {
+        db.messages = db.messages.filter(m => m.to !== to).concat(db.messages.filter(m => m.to === to).slice(0, MAX_PER_ADDR - 1));
+        db.messages.unshift({ id: crypto.randomBytes(8).toString('hex'), to, from: 'TempMail', subject: 'Inbox penuh — email baru ditolak', text: 'Inbox sudah mencapai 100 email. Email berikutnya ditolak sampai ada yang dihapus atau kedaluwarsa.', code: '', attachments: [], at: Date.now(), read: false, system: true, verified: true });
+      }
+      continue;
+    }
     db.messages.unshift({
       id: crypto.randomBytes(8).toString('hex'), to,
       from: parsed.from || from, subject: parsed.subject,
-      text: parsed.text, code: parsed.code, attachments: parsed.attachments, at: Date.now(), read: false
+      text: parsed.text, code: parsed.code, attachments: parsed.attachments, at: Date.now(), read: false, verified: parsed.verified
     });
+    stored++;
   }
+  save();
+  return stored;
+}
+function placeholder(to, subject, text) {
+  if (db.messages.some(m => m.to === to && m.system && m.subject === subject && Date.now() - m.at < 3600000)) return;
+  db.messages.unshift({ id: crypto.randomBytes(8).toString('hex'), to, from: 'TempMail', subject, text, code: '', attachments: [], at: Date.now(), read: false, system: true, verified: true });
+  db.messages = db.messages.slice(0, MAX_PER_ADDR);
   save();
 }
 
 // ---------- Web inbox ----------
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sign = v => crypto.createHmac('sha256', SECRET).update(v).digest('hex');
-const authed = req => { const c = (req.headers.cookie || '').match(/tm=([^;]+)/); return c && c[1] === sign('ok'); };
-let loginFails = []; // satu hitungan global: penggunanya cuma pemilik, per-IP bisa dipalsukan
+const sessions = new Map(); // token acak -> kedaluwarsa; cookie curian tidak abadi
+const sessionToken = req => { const c = (req.headers.cookie || '').match(/tm=([a-f0-9]{64})/); return c ? c[1] : ''; };
+const authed = req => { const t = sessionToken(req); const exp = sessions.get(t); if (!exp) return false; if (Date.now() > exp) { sessions.delete(t); return false; } return true; };
+const csrfToken = req => sign('csrf:' + sessionToken(req));
+function csrfOk(req, body) {
+  const origin = req.headers.origin;
+  if (origin) { try { if (new URL(origin).host !== req.headers.host) return false; } catch { return false; } }
+  const given = req.headers['x-csrf'] || new URLSearchParams(body || '').get('csrf') || '';
+  return given.length === 64 && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(csrfToken(req)));
+}
+let loginFails = new Map(); // per-IP
+const clientIp = req => String(req.headers['cf-connecting-ip'] || (req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || '?').trim();
 const validLocal = a => /^[a-f0-9]+$/.test(a || '') ? a : null;
 const CSS = `
 :root{--bg:#f2f5f3;--card:#fff;--text:#17211c;--muted:#55645b;--border:#d8e1db;--accent:#0f7a57;--accent-hover:#0b6b4d;--accent-text:#0b6b4d;--danger:#b3261e;--soft:#e6f3ec;--warn-bg:#fdecea;--warn-text:#7a1a14;--shadow:0 1px 2px rgba(23,33,28,.06),0 4px 16px rgba(23,33,28,.05);color-scheme:light}
@@ -409,17 +446,17 @@ function detailHtml(m) {
     if (a.tooLarge || !a.dataB64) return `<div class="att-row"><div class="att-main"><div class="att-name">${esc(a.name)}</div><div class="att-meta">${meta}</div></div><div class="att-blocked">Terlalu besar — tidak disimpan</div></div>`;
     return `<div class="att-row"><div class="att-main"><div class="att-name">${esc(a.name)}</div><div class="att-meta">${meta}</div></div><a class="att-dl" href="/api/attachment?id=${encodeURIComponent(m.id)}&i=${i}" download>Unduh</a></div>`;
   }).join('')}<small>Lampiran tidak dibuka otomatis. Unduh hanya bila kamu yakin pengirimnya; pindai dulu sebelum membuka.</small></div>` : '';
-  return `<button type="button" class="btn-sec back" id="backBtn">← Kembali</button><div class="detail-subj">${esc(p.subject)}</div><div class="detail-meta"><!--email_off-->Dari ${esc(p.from)}<br>Ke ${esc(m.to.split('@')[0])}<span>@</span>${esc(m.to.split('@')[1]||'')}<!--/email_off--> · ${when}</div>${codeHtml}${linkWarn}<div class="msg"><div class="body">${linkify(esc(p.text || '(isi kosong)'))}</div></div>${attHtml}<div style="margin-top:16px"><button type="button" class="btn-danger" data-del="${m.id}">Hapus pesan</button></div>`;
+  return `<button type="button" class="btn-sec back" id="backBtn">← Kembali</button><div class="detail-subj">${esc(p.subject)}</div><div class="detail-meta"><!--email_off-->Dari ${esc(p.from)} ${m.verified ? '<span class="chip">pengirim terverifikasi</span>' : '<span class="chip">⚠️ pengirim tidak terverifikasi</span>'}<br>Ke ${esc(m.to.split('@')[0])}<span>@</span>${esc(m.to.split('@')[1]||'')}<!--/email_off--> · ${when}</div>${codeHtml}${linkWarn}<div class="msg"><div class="body">${linkify(esc(p.text || '(isi kosong)'))}</div></div>${attHtml}<div style="margin-top:16px"><button type="button" class="btn-danger" data-del="${m.id}">Hapus pesan</button></div>`;
 }
 const fresh = m => Date.now() - m.at < TTL;
 function inboxData(addr) {
-  const msgs = db.messages.filter(m => fresh(m) && (!addr || m.to === addr)).slice(0, 50);
+  const msgs = db.messages.filter(m => fresh(m) && (!addr || m.to === addr)).slice(0, MAX_PER_ADDR);
   return { unread: msgs.filter(m => !m.read).length, messages: msgs.map(m => ({ id: m.id, at: m.at, read: !!m.read, html: rowHtml(m) })) };
 }
 http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const SEC = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" };
-  const html = (code, body, extra = {}) => { res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', ...SEC, ...extra }); res.end(body); };
+  const html = (code, body, extra = {}) => { res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SEC, ...extra }); res.end(body); };
   const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...SEC }); res.end(JSON.stringify(obj)); };
   if (url.pathname === '/health') { res.writeHead(200); return res.end('ok'); }
   if (url.pathname === '/webhook/email' && req.method === 'POST') {
@@ -437,22 +474,28 @@ http.createServer((req, res) => {
         const registered = dest.endsWith('@' + DOMAIN) && db.addresses[dest] && Date.now() - db.addresses[dest] < TTL;
         // rawB64 jalur baru; raw string diterima selama Worker lama belum terganti.
         const rawBuf = rawB64 ? Buffer.from(String(rawB64), 'base64') : raw ? Buffer.from(String(raw).replace(/\n/g, '\r\n').replace(/\r\r\n/g, '\r\n'), 'utf8') : null;
-        if (!registered || !rawBuf || !rawBuf.length || rawBuf.length > MAX_SIZE) return json(200, { stored: false });
-        store(String(from || ''), [dest], rawBuf.toString('latin1'));
-        json(200, { stored: true });
+        if (!registered) return json(200, { stored: false, reason: 'alamat tidak terdaftar/kedaluwarsa' });
+        if (!rawBuf || !rawBuf.length) return json(200, { stored: false, reason: 'email kosong' });
+        if (rawBuf.length > MAX_SIZE) { placeholder(dest, 'Email terlalu besar ditolak', 'Sebuah email melebihi 1 MB dan tidak disimpan.'); return json(200, { stored: false, reason: 'terlalu besar' }); }
+        const n = store(String(from || ''), [dest], rawBuf.toString('latin1'));
+        json(200, n ? { stored: true } : { stored: false, reason: 'inbox penuh' });
       } catch { res.writeHead(400); res.end('bad request'); }
     }); return;
   }
   if (!PASSWORD) return html(503, page('TempMail', '<div class="card">ACCESS_PASSWORD belum diatur.</div>'));
   if (url.pathname === '/login' && req.method === 'POST') {
     let b = ''; req.on('data', c => { b += c; if (b.length > 10240) req.destroy(); }); req.on('end', () => {
-      loginFails = loginFails.filter(t => Date.now() - t < 600000);
-      if (loginFails.length >= 10) return html(429, page('Login', '<div class="card">Terlalu banyak percobaan. Tunggu 10 menit.</div>'));
+      const ip = clientIp(req);
+      const fails = (loginFails.get(ip) || []).filter(t => Date.now() - t < 600000);
+      if (fails.length >= 10) return html(429, page('Login', '<div class="card">Terlalu banyak percobaan dari alamat ini. Tunggu 10 menit.</div>'));
       const pw = new URLSearchParams(b).get('password') || '';
-      const ok = pw.length === PASSWORD.length && crypto.timingSafeEqual(Buffer.from(pw), Buffer.from(PASSWORD));
-      if (!ok) { loginFails.push(Date.now()); return html(401, page('Login', '<div class="card">Password salah. <a href="/">Coba lagi</a></div>')); }
-      loginFails = [];
-      res.writeHead(302, { Location: '/', 'Set-Cookie': `tm=${sign('ok')}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400` }); res.end();
+      const hash = v => crypto.createHash('sha256').update(String(v), 'utf8').digest();
+      const ok = crypto.timingSafeEqual(hash(pw), hash(PASSWORD));
+      if (!ok) { fails.push(Date.now()); loginFails.set(ip, fails); return html(401, page('Login', '<div class="card">Password salah. <a href="/">Coba lagi</a></div>')); }
+      loginFails.delete(ip);
+      const token = crypto.randomBytes(32).toString('hex');
+      sessions.set(token, Date.now() + 86400000);
+      res.writeHead(302, { Location: '/', 'Set-Cookie': `tm=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400` }); res.end();
     }); return;
   }
   if (!authed(req)) {
@@ -487,16 +530,27 @@ http.createServer((req, res) => {
     });
     return res.end(buf);
   }
+  if (url.pathname === '/logout' && req.method === 'POST') {
+    let b = ''; req.on('data', c => { b += c; if (b.length > 10240) req.destroy(); }); req.on('end', () => {
+      if (!csrfOk(req, b)) return html(403, page('TempMail', '<div class="card">Permintaan ditolak (CSRF).</div>'));
+      sessions.delete(sessionToken(req));
+      res.writeHead(302, { Location: '/', 'Set-Cookie': 'tm=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0' }); res.end();
+    }); return;
+  }
   if (url.pathname === '/new' && req.method === 'POST') {
+    let b = ''; req.on('data', c => { b += c; if (b.length > 10240) req.destroy(); }); req.on('end', () => {
+    if (!csrfOk(req, b)) return html(403, page('TempMail', '<div class="card">Permintaan ditolak (CSRF).</div>'));
     const local = crypto.randomBytes(5).toString('hex');
     // Alamat baru menggantikan yang lama: alamat lama + semua emailnya dihapus.
     db.addresses = { [local + '@' + DOMAIN]: Date.now() };
     db.messages = [];
     save();
-    res.writeHead(302, { Location: '/?a=' + local }); return res.end();
+    res.writeHead(302, { Location: '/?a=' + local }); res.end();
+    }); return;
   }
   if (url.pathname === '/delete' && req.method === 'POST') {
     let b = ''; req.on('data', c => { b += c; if (b.length > 10240) req.destroy(); }); req.on('end', () => {
+      if (!csrfOk(req, b)) return json(403, { error: 'csrf' });
       const id = new URLSearchParams(b).get('id');
       db.messages = db.messages.filter(m => m.id !== id); save();
       if ((req.headers.accept || '').includes('application/json')) return json(200, { ok: true });
@@ -504,21 +558,23 @@ http.createServer((req, res) => {
     }); return;
   }
   const a = validLocal(url.searchParams.get('a'));
-  const active = Object.keys(db.addresses)[0] || null;
+  const activeEntry = Object.entries(db.addresses).find(([, t]) => Date.now() - t < TTL);
+  const active = activeEntry ? activeEntry[0] : null;
+  const csrf = csrfToken(req);
   const addr = active; // ?a= penanda /new saja; tampil selalu alamat aktif terdaftar
   const data = inboxData(addr);
   const list = data.messages.map(m => m.html).join('') || '<div class="empty"><b>Belum ada email</b>Email masuk akan tampil di sini, otomatis terhapus setelah 24 jam.</div>';
   html(200, page('TempMail', `
-<div class="card"><div class="head"><h2>TempMail Pribadi</h2>${themeBtn}</div>
-${addr ? `<!--email_off--><button type="button" class="addr" id="addr" title="Ketuk untuk menyalin">${esc(addr.split('@')[0])}<span>@</span>${esc(DOMAIN)}<small>Ketuk alamat untuk menyalin</small></button><!--/email_off--><div class="row"><button type="button" id="copyAddr">Salin alamat</button><form method="post" action="/new"><button class="btn-sec">Alamat baru</button></form></div><p><small>Satu alamat aktif · buat baru menghapus alamat lama + emailnya · berlaku 24 jam · terima saja</small></p>`
-      : `<form method="post" action="/new"><button>Buat Alamat Acak Baru</button></form><p><small>Terima saja, tidak bisa kirim · auto-hapus 24 jam</small></p>`}
+<div class="card"><div class="head"><h2>TempMail Pribadi</h2><span style="display:flex;gap:8px">${themeBtn}<form method="post" action="/logout"><input type="hidden" name="csrf" value="${csrf}"><button class="btn-sec" style="width:auto">Keluar</button></form></span></div>
+${addr ? `<!--email_off--><button type="button" class="addr" id="addr" title="Ketuk untuk menyalin">${esc(addr.split('@')[0])}<span>@</span>${esc(DOMAIN)}<small>Ketuk alamat untuk menyalin</small></button><!--/email_off--><div class="row"><button type="button" id="copyAddr">Salin alamat</button><form method="post" action="/new" onsubmit="return confirm('Buat alamat baru? Alamat ${esc(addr)} dan ${data.messages.length} email di inbox akan dihapus permanen.')"><input type="hidden" name="csrf" value="${csrf}"><button class="btn-sec">Alamat baru</button></form></div><p><small>Satu alamat aktif · berlaku sampai ${new Date(activeEntry[1] + TTL).toLocaleString('id-ID', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} · terima saja</small></p>`
+      : `<form method="post" action="/new"><input type="hidden" name="csrf" value="${csrf}"><button>Buat Alamat Acak Baru</button></form><p><small>Terima saja, tidak bisa kirim · auto-hapus 24 jam</small></p>`}
 </div>
 <div class="card"><div class="head"><h3>Inbox <span class="count" id="unreadCount" ${data.unread ? '' : 'hidden'}>${data.unread}</span></h3><button type="button" id="refresh">↻ Refresh</button></div>
 <p><small id="status">Otomatis diperbarui tiap 15 detik.</small></p>
 <input class="search" id="search" type="search" aria-label="Cari pesan" placeholder="Cari pengirim, subjek, isi…">
 <div id="list">${list}</div><div id="detail" hidden></div></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script>
-const addrLocal=${JSON.stringify(addr ? addr.split('@')[0] : '')},addrDomain=${JSON.stringify(DOMAIN)};
+const CSRF="${csrf}",addrLocal=${JSON.stringify(addr ? addr.split('@')[0] : '')},addrDomain=${JSON.stringify(DOMAIN)};
 const listEl=document.getElementById('list'),detailEl=document.getElementById('detail'),statusEl=document.getElementById('status'),btn=document.getElementById('refresh'),searchEl=document.getElementById('search'),countEl=document.getElementById('unreadCount');
 const EMPTY='<div class="empty"><b>Belum ada email</b>Email masuk akan tampil di sini, otomatis terhapus setelah 24 jam.</div>';
 let busy=false,inDetail=false;const toastEl=document.getElementById('toast');let toastT;function toast(msg){toastEl.textContent=msg;toastEl.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>toastEl.classList.remove('show'),2000)}async function copyText(t,msg){try{await navigator.clipboard.writeText(t);toast(msg)}catch(e){toast('Gagal menyalin, salin manual ya')}}
@@ -533,8 +589,9 @@ searchEl.addEventListener('input',applySearch);
 async function refresh(manual){
   if(busy)return;busy=true;btn.disabled=true;btn.innerHTML='<span class="spin">↻</span> Memuat…';
   try{
-    const r=await fetch('/api/inbox'+(addrLocal?'?a='+encodeURIComponent(addrLocal):''),{headers:{Accept:'application/json'}});
+    const r=await fetch('/api/inbox'+(addrLocal?'?a='+encodeURIComponent(addrLocal):''),{headers:{Accept:'application/json'},signal:AbortSignal.timeout(10000)});
     if(r.status===401){location.reload();return}
+    if(!r.ok)throw new Error(r.status);
     const d=await r.json();
     countEl.textContent=d.unread;countEl.hidden=!d.unread;
     if(!inDetail){listEl.innerHTML=d.messages.length?d.messages.map(m=>m.html).join(''):EMPTY;applySearch()}
@@ -546,8 +603,9 @@ btn.addEventListener('click',()=>refresh(true));
 setInterval(()=>{if(!document.hidden)refresh(false)},15000);
 async function openMsg(id){
   try{
-    const r=await fetch('/api/message?id='+encodeURIComponent(id),{headers:{Accept:'application/json'}});
+    const r=await fetch('/api/message?id='+encodeURIComponent(id),{headers:{Accept:'application/json'},signal:AbortSignal.timeout(10000)});
     if(r.status===401){location.reload();return}
+    if(!r.ok){toast('Pesan sudah tidak ada');refresh(false);return}
     const d=await r.json();
     detailEl.innerHTML=d.html;detailEl.hidden=false;listEl.hidden=true;searchEl.hidden=true;inDetail=true;
     window.scrollTo({top:detailEl.offsetTop-16,behavior:'smooth'});
@@ -560,7 +618,7 @@ document.addEventListener('click',async e=>{
   const cp=e.target.closest('[data-copy]');if(cp){await copyText(cp.dataset.copy,'Kode tersalin ✓');return}
   if(e.target.closest('#backBtn')){backToList();return}
   const del=e.target.closest('[data-del]');
-  if(del){e.stopPropagation();del.disabled=true;await fetch('/delete',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:'id='+encodeURIComponent(del.dataset.del)});if(inDetail)backToList();else refresh(false);return}
+  if(del){e.stopPropagation();if(!confirm('Hapus pesan ini permanen?'))return;del.disabled=true;try{const r=await fetch('/delete',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json','x-csrf':CSRF},body:'id='+encodeURIComponent(del.dataset.del),signal:AbortSignal.timeout(10000)});if(!r.ok)throw new Error(r.status)}catch(err){toast('Gagal menghapus');del.disabled=false;return}if(inDetail)backToList();else refresh(false);return}
   const row=e.target.closest('[data-open]');if(row)openMsg(row.dataset.open);
 });
 document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches&&e.target.matches('[data-open]'))openMsg(e.target.dataset.open)});

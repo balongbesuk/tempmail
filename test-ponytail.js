@@ -13,22 +13,22 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-test-'));
 // Seed: alamat segar + email kedaluwarsa 25 jam (dengan lampiran) + email lama ber-raw.
 const oldAt = Date.now() - 25 * 3600 * 1000;
 fs.writeFileSync(path.join(dir, 'mail.json'), JSON.stringify({
-  addresses: { 'abc123@galaxynet.my.id': Date.now() },
+  addresses: { 'abc123@contoh.test': Date.now() },
   messages: [
-    { id: 'lama1', to: 'abc123@galaxynet.my.id', from: 'a@b.c', subject: 'kedaluwarsa', text: 'rahasia lama', code: '', at: oldAt, read: false,
+    { id: 'lama1', to: 'abc123@contoh.test', from: 'a@b.c', subject: 'kedaluwarsa', text: 'rahasia lama', code: '', at: oldAt, read: false,
       attachments: [{ name: 'x.pdf', type: 'application/pdf', size: 3, dangerous: false, tooLarge: false, dataB64: Buffer.from('pdf').toString('base64') }] },
-    { id: 'raw1', to: 'abc123@galaxynet.my.id', from: 'a@b.c', subject: 'mentah', text: '.ib_row{color:red} kode 112233', code: '', at: Date.now(), read: false,
+    { id: 'raw1', to: 'abc123@contoh.test', from: 'a@b.c', subject: 'mentah', text: '.ib_row{color:red} kode 112233', code: '', at: Date.now(), read: false,
       raw: 'From: a@b.c\r\nSubject: bersih\r\nContent-Type: text/plain\r\n\r\nkode verifikasi 112233' }
   ]
 }));
-const env = { ...process.env, WEB_PORT: PORT, ACCESS_PASSWORD: 'tes123', SESSION_SECRET: 'tes', WEBHOOK_SECRET: 'wh', DATA_DIR: dir };
+const env = { ...process.env, DOMAIN: 'contoh.test', WEB_PORT: PORT, ACCESS_PASSWORD: 'kuat-tes-12345', SESSION_SECRET: 's'.repeat(40), WEBHOOK_SECRET: 'w'.repeat(40), DATA_DIR: dir };
 const srv = spawn('node', [path.join(__dirname, 'server.js')], { env, stdio: 'ignore' });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const post = (p, body, headers = {}) => fetch(BASE + p, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
 (async () => {
   try {
     for (let i = 0; i < 50; i++) { try { if ((await fetch(BASE + '/health')).ok) break; } catch {} await sleep(100); }
-    const login = await fetch(BASE + '/login', { method: 'POST', body: new URLSearchParams({ password: 'tes123' }), redirect: 'manual' });
+    const login = await fetch(BASE + '/login', { method: 'POST', body: new URLSearchParams({ password: 'kuat-tes-12345' }), redirect: 'manual' });
     const cookie = login.headers.get('set-cookie').split(';')[0];
     // Kedaluwarsa: tidak tampil di inbox, detail + lampiran 404.
     const inbox0 = await (await fetch(BASE + '/api/inbox?a=abc123', { headers: { cookie } })).json();
@@ -47,16 +47,20 @@ const post = (p, body, headers = {}) => fetch(BASE + p, { method: 'POST', header
     const page = await (await fetch(BASE + '/?a=' + evil, { headers: { cookie } })).text();
     assert(!page.includes('alert(1)'), 'XSS ?a= bocor');
     // Webhook tanpa secret 401; alamat @mail. lama tidak diterima.
-    assert.strictEqual((await post('/webhook/email', { to: 'abc123@galaxynet.my.id', raw: 'x' })).status, 401);
-    const mailOld = await post('/webhook/email', { to: 'abc123@mail.galaxynet.my.id', from: 'a@b.c', raw: 'From: a@b.c\r\n\r\nisi' }, { 'x-webhook-secret': 'wh' });
+    assert.strictEqual((await post('/webhook/email', { to: 'abc123@contoh.test', raw: 'x' })).status, 401);
+    const mailOld = await post('/webhook/email', { to: 'abc123@mail.contoh.test', from: 'a@b.c', raw: 'From: a@b.c\r\n\r\nisi' }, { 'x-webhook-secret': 'w'.repeat(40) });
     assert.strictEqual((await mailOld.json()).stored, false, 'cabang @mail. masih hidup');
     // Alamat baru + multipart bersarang sangat dalam tidak crash
-    const nw = await fetch(BASE + '/new', { method: 'POST', headers: { cookie }, redirect: 'manual' });
+    const home0 = await (await fetch(BASE + '/', { headers: { cookie } })).text();
+    const csrf = (home0.match(/name="csrf" value="([a-f0-9]{64})"/) || [])[1];
+    assert(csrf, 'token CSRF tidak ada');
+    assert.strictEqual((await fetch(BASE + '/new', { method: 'POST', headers: { cookie }, redirect: 'manual' })).status, 403, 'POST /new tanpa CSRF lolos');
+    const nw = await fetch(BASE + '/new', { method: 'POST', headers: { cookie }, body: new URLSearchParams({ csrf }), redirect: 'manual' });
     const local = new URL(nw.headers.get('location'), BASE).searchParams.get('a');
-    const to = local + '@galaxynet.my.id';
+    const to = local + '@contoh.test';
     let raw = 'From: a@b.c\r\nSubject: dalam\r\nContent-Type: text/plain\r\n\r\nisi';
     for (let i = 0; i < 200; i++) raw = 'From: a@b.c\r\nSubject: dalam\r\nContent-Type: multipart/mixed; boundary=B' + i + '\r\n\r\n--B' + i + '\r\n' + raw.replace(/^From:.*\r\nSubject:.*\r\n/, '') + '\r\n--B' + i + '--';
-    assert.strictEqual((await (await post('/webhook/email', { to, from: 'a@b.c', raw }, { 'x-webhook-secret': 'wh' })).json()).stored, true);
+    assert.strictEqual((await (await post('/webhook/email', { to, from: 'a@b.c', raw }, { 'x-webhook-secret': 'w'.repeat(40) })).json()).stored, true);
     assert((await fetch(BASE + '/health')).ok, 'server crash oleh multipart dalam');
     // HTML jahat + lampiran EXE/docm diblokir, biner 8-bit via rawB64 utuh.
     const bin = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
@@ -67,7 +71,7 @@ const post = (p, body, headers = {}) => fetch(BASE + p, { method: 'POST', header
         '--BB\r\nContent-Type: application/vnd.ms-word.document.macroEnabled.12\r\nContent-Disposition: attachment; filename="makro.docm"\r\nContent-Transfer-Encoding: base64\r\n\r\nUEs=\r\n' +
         '--BB\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="data.dat"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n'),
       bin, Buffer.from('\r\n--BB--\r\n')]);
-    assert.strictEqual((await (await post('/webhook/email', { to, from: 'j@b.c', rawB64: mime.toString('base64') }, { 'x-webhook-secret': 'wh' })).json()).stored, true);
+    assert.strictEqual((await (await post('/webhook/email', { to, from: 'j@b.c', rawB64: mime.toString('base64') }, { 'x-webhook-secret': 'w'.repeat(40) })).json()).stored, true);
     const inbox = await (await fetch(BASE + '/api/inbox?a=' + local, { headers: { cookie } })).json();
     const id = inbox.messages[0].id;
     const detail = await (await fetch(BASE + '/api/message?id=' + id, { headers: { cookie } })).json();
@@ -80,20 +84,22 @@ const post = (p, body, headers = {}) => fetch(BASE + p, { method: 'POST', header
     assert(!fs.readFileSync(path.join(dir, 'mail.json'), 'utf8').includes('"raw"'), 'raw tersimpan lagi');
     // Email raw ~900 KB via base64 diterima (batas Worker/server klop).
     const big = 'From: a@b.c\r\nSubject: besar\r\nContent-Type: text/plain\r\n\r\n' + 'a'.repeat(900000);
-    assert.strictEqual((await (await post('/webhook/email', { to, from: 'a@b.c', rawB64: Buffer.from(big).toString('base64') }, { 'x-webhook-secret': 'wh' })).json()).stored, true, 'email 900KB mental');
+    assert.strictEqual((await (await post('/webhook/email', { to, from: 'a@b.c', rawB64: Buffer.from(big).toString('base64') }, { 'x-webhook-secret': 'w'.repeat(40) })).json()).stored, true, 'email 900KB mental');
     // Body login raksasa tidak mematikan server
     await fetch(BASE + '/login', { method: 'POST', body: 'password=' + 'x'.repeat(100000) }).catch(() => {});
     assert((await fetch(BASE + '/health')).ok, 'server crash oleh body besar');
-    // Batas login global: x-forwarded-for berganti-ganti tetap terkunci sesudah 10 gagal.
-    for (let i = 0; i < 10; i++) await fetch(BASE + '/login', { method: 'POST', headers: { 'x-forwarded-for': '1.2.3.' + i }, body: new URLSearchParams({ password: 'salah' }) });
-    const locked = await fetch(BASE + '/login', { method: 'POST', headers: { 'x-forwarded-for': '9.9.9.9' }, body: new URLSearchParams({ password: 'tes123' }), redirect: 'manual' });
-    assert.strictEqual(locked.status, 429, 'batas login global tidak mengunci');
+    // Batas login per-IP: x-forwarded-for berganti-ganti tetap terkunci sesudah 10 gagal.
+    for (let i = 0; i < 10; i++) await fetch(BASE + '/login', { method: 'POST', headers: { 'cf-connecting-ip': '1.2.3.4' }, body: new URLSearchParams({ password: 'salah' }) });
+    const locked = await fetch(BASE + '/login', { method: 'POST', headers: { 'cf-connecting-ip': '1.2.3.4' }, body: new URLSearchParams({ password: 'kuat-tes-12345' }), redirect: 'manual' });
+    assert.strictEqual(locked.status, 429, 'batas login per-IP tidak mengunci');
+    const otherIp = await fetch(BASE + '/login', { method: 'POST', headers: { 'cf-connecting-ip': '9.9.9.9' }, body: new URLSearchParams({ password: 'kuat-tes-12345' }), redirect: 'manual' });
+    assert.strictEqual(otherIp.status, 302, 'IP lain ikut terkunci');
     // Script inline halaman harus valid: satu SyntaxError mematikan salin/refresh/buka pesan.
     const home = await (await fetch(BASE + '/', { headers: { cookie } })).text();
     const scripts = [...home.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
     assert(scripts.length >= 3, 'script halaman hilang');
     for (const sc of scripts) new vm.Script(sc);
     assert(home.includes('copyAddr') && home.includes('setInterval') && home.includes('openMsg'), 'fungsi inbox hilang');
-    console.log('LULUS: kedaluwarsa tersaring, login global, tanpa raw, simpan atomik 600, EXE/docm diblokir, biner utuh, email 900KB masuk, XSS tertutup, script inline valid');
+    console.log('LULUS: kedaluwarsa tersaring, login per-IP, tanpa raw, simpan atomik 600, EXE/docm diblokir, biner utuh, email 900KB masuk, XSS tertutup, script inline valid');
   } finally { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
 })().catch(e => { console.error('GAGAL', e.message); process.exit(1); });

@@ -1,10 +1,10 @@
-// Contoh saja — salin ke ecosystem.config.cjs di VPS dan isi secret asli di sana.
-// ecosystem.config.cjs tidak boleh di-commit (sudah di .gitignore).
+// Contoh saja — salin ke ecosystem.config.cjs di VPS dan isi nilai asli di sana.
+// Server menolak jalan bila placeholder belum diganti / secret terlalu pendek.
 module.exports = { apps: [{ name: 'tempmail', script: 'server.js', env: {
-  DOMAIN: 'galaxynet.my.id',
+  DOMAIN: 'contoh.com',
   WEB_PORT: 8790,
-  ACCESS_PASSWORD: 'GANTI-DENGAN-PASSWORD-ASLI',
-  SESSION_SECRET: 'GANTI-DENGAN-SECRET-ASLI',
-  WEBHOOK_SECRET: 'GANTI-DENGAN-SECRET-ASLI',
-  DATA_DIR: '/www/wwwroot/tempmail/data'
+  ACCESS_PASSWORD: 'GANTI-DENGAN-PASSWORD-ASLI-MINIMAL-12-KARAKTER',
+  SESSION_SECRET: 'GANTI-DENGAN-SECRET-ACAK-MINIMAL-32-KARAKTER',
+  WEBHOOK_SECRET: 'GANTI-DENGAN-SECRET-ACAK-MINIMAL-32-KARAKTER',
+  DATA_DIR: './data'
 } }] };
